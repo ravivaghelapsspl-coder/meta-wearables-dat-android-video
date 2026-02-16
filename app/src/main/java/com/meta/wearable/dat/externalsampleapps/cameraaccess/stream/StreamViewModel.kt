@@ -47,6 +47,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +63,8 @@ class StreamViewModel(
   companion object {
     private const val TAG = "StreamViewModel"
     private val INITIAL_STATE = StreamUiState()
+    // Minimum interval between frame processing (ms) — targets ~30fps to avoid overwhelming the system
+    private const val MIN_FRAME_INTERVAL_MS = 33L
   }
 
   private val deviceSelector: DeviceSelector = wearablesViewModel.deviceSelector
@@ -73,20 +76,35 @@ class StreamViewModel(
   private var videoJob: Job? = null
   private var stateJob: Job? = null
 
+  // Frame rate throttling to prevent parcel data / memory errors
+  private var lastFrameTimeMs = 0L
+  private val isProcessingFrame = AtomicBoolean(false)
+
+  // Reusable byte array output stream to reduce GC pressure
+  private val reusableOutputStream = ByteArrayOutputStream()
+
   fun startStream() {
+    // Cancel any existing jobs and close previous session to prevent resource leaks
     videoJob?.cancel()
     stateJob?.cancel()
-    val streamSession =
-        Wearables.startStreamSession(
-                getApplication(),
-                deviceSelector,
-                StreamConfiguration(videoQuality = VideoQuality.LOW, 60),
-            )
-            .also { streamSession = it }
-    videoJob = viewModelScope.launch { streamSession.videoStream.collect { handleVideoFrame(it) } }
+    streamSession?.close()
+
+    // Assign directly to the class field (not a local variable) to maintain a strong reference.
+    // This prevents the DAT SDK's link lease from being garbage collected, which causes
+    // the connection to downgrade from MEDIUM/HIGH to LOW and break the video stream.
+    val session = Wearables.startStreamSession(
+            getApplication(),
+            deviceSelector,
+            StreamConfiguration(videoQuality = VideoQuality.LOW, 60),
+        )
+    streamSession = session
+
+    videoJob = viewModelScope.launch {
+      session.videoStream.collect { handleVideoFrame(it) }
+    }
     stateJob =
         viewModelScope.launch {
-          streamSession.state.collect { currentState ->
+          session.state.collect { currentState ->
             val prevState = _uiState.value.streamSessionState
             _uiState.update { it.copy(streamSessionState = currentState) }
 
@@ -106,7 +124,11 @@ class StreamViewModel(
     stateJob = null
     streamSession?.close()
     streamSession = null
+    // Recycle the current bitmap before clearing state
+    _uiState.value.videoFrame?.recycle()
+    _uiState.value.capturedPhoto?.recycle()
     _uiState.update { INITIAL_STATE }
+    isProcessingFrame.set(false)
   }
 
   fun capturePhoto() {
@@ -174,29 +196,71 @@ class StreamViewModel(
   }
 
   private fun handleVideoFrame(videoFrame: VideoFrame) {
+    // Frame rate throttling: skip frames that arrive too fast to prevent
+    // parcel data errors and memory pressure from bitmap accumulation
+    val now = System.currentTimeMillis()
+    if (now - lastFrameTimeMs < MIN_FRAME_INTERVAL_MS) {
+      return // Drop this frame
+    }
 
-    // VideoFrame contains raw I420 video data in a ByteBuffer
-    val buffer = videoFrame.buffer
-    val dataSize = buffer.remaining()
-    val byteArray = ByteArray(dataSize)
+    // Prevent concurrent frame processing — drop frame if previous is still being processed
+    if (!isProcessingFrame.compareAndSet(false, true)) {
+      return
+    }
 
-    // Save current position
-    val originalPosition = buffer.position()
-    buffer.get(byteArray)
-    // Restore position
-    buffer.position(originalPosition)
+    try {
+      lastFrameTimeMs = now
 
-    // Convert I420 to NV21 format which is supported by Android's YuvImage
-    val nv21 = convertI420toNV21(byteArray, videoFrame.width, videoFrame.height)
-    val image = YuvImage(nv21, ImageFormat.NV21, videoFrame.width, videoFrame.height, null)
-    val out =
-        ByteArrayOutputStream().use { stream ->
-          image.compressToJpeg(Rect(0, 0, videoFrame.width, videoFrame.height), 50, stream)
-          stream.toByteArray()
-        }
+      // VideoFrame contains raw I420 video data in a ByteBuffer
+      val buffer = videoFrame.buffer
+      val dataSize = buffer.remaining()
+      if (dataSize <= 0) {
+        Log.w(TAG, "Received empty video frame buffer, skipping")
+        return
+      }
 
-    val bitmap = BitmapFactory.decodeByteArray(out, 0, out.size)
-    _uiState.update { it.copy(videoFrame = bitmap) }
+      val byteArray = ByteArray(dataSize)
+
+      // Save current position
+      val originalPosition = buffer.position()
+      buffer.get(byteArray)
+      // Restore position
+      buffer.position(originalPosition)
+
+      // Convert I420 to NV21 format which is supported by Android's YuvImage
+      val expectedSize = videoFrame.width * videoFrame.height * 3 / 2
+      if (byteArray.size < expectedSize) {
+        Log.w(TAG, "Frame data size (${byteArray.size}) smaller than expected ($expectedSize), skipping")
+        return
+      }
+
+      val nv21 = convertI420toNV21(byteArray, videoFrame.width, videoFrame.height)
+      val image = YuvImage(nv21, ImageFormat.NV21, videoFrame.width, videoFrame.height, null)
+
+      // Reuse the output stream to reduce allocation pressure
+      reusableOutputStream.reset()
+      image.compressToJpeg(Rect(0, 0, videoFrame.width, videoFrame.height), 50, reusableOutputStream)
+      val out = reusableOutputStream.toByteArray()
+
+      val newBitmap = BitmapFactory.decodeByteArray(out, 0, out.size)
+      if (newBitmap == null) {
+        Log.w(TAG, "Failed to decode video frame bitmap, skipping")
+        return
+      }
+
+      // Recycle the old bitmap to prevent memory leaks that cause parcel data errors
+      val oldBitmap = _uiState.value.videoFrame
+      _uiState.update { it.copy(videoFrame = newBitmap) }
+      oldBitmap?.recycle()
+    } catch (e: OutOfMemoryError) {
+      Log.e(TAG, "OOM while processing video frame, skipping", e)
+      // Try to recover by triggering GC
+      System.gc()
+    } catch (e: Exception) {
+      Log.e(TAG, "Error processing video frame", e)
+    } finally {
+      isProcessingFrame.set(false)
+    }
   }
 
   // Convert I420 (YYYYYYYY:UUVV) to NV21 (YYYYYYYY:VUVU)
@@ -312,6 +376,7 @@ class StreamViewModel(
     super.onCleared()
     stopStream()
     stateJob?.cancel()
+    reusableOutputStream.close()
   }
 
   class Factory(
